@@ -86,6 +86,12 @@ CREATE TABLE report_validation (
   evidence_text TEXT
 );
 
+CREATE TABLE report_date_review_queue (
+  report_id TEXT PRIMARY KEY REFERENCES report(report_id),
+  review_reason TEXT NOT NULL,
+  queued_at TEXT NOT NULL
+);
+
 CREATE TABLE report_file (
   file_id INTEGER PRIMARY KEY,
   report_id TEXT NOT NULL REFERENCES report(report_id),
@@ -188,7 +194,7 @@ CREATE INDEX idx_gap_status ON coverage_gap(status, gap_scope);
 CREATE VIEW vw_report_catalog AS
 SELECT r.report_id, i.canonical_name AS issuer, COALESCE(r.ticker,i.canonical_ticker) AS ticker,
        r.report_frequency, r.document_subtype, r.core_report_flag, r.report_year_label,
-       r.report_period_end, r.document_title, r.webpage_title, s.source_page_url,
+       r.report_period_end, r.date_source, r.document_title, r.webpage_title, s.source_page_url,
        s.download_url, s.source_tier, v.verification_status, f.local_path, f.sha256
 FROM report r JOIN issuer i ON i.issuer_id=r.issuer_id
 LEFT JOIN report_source s ON s.report_id=r.report_id AND s.is_preferred=1
@@ -205,6 +211,7 @@ FROM report_fact f JOIN report r ON r.report_id=f.report_id JOIN issuer i ON i.i
 
 CREATE VIEW vw_data_quality_flags AS
 SELECT r.report_id, i.canonical_name AS issuer, r.report_year_label, r.report_period_end,
+       r.date_source,
        r.report_frequency, s.source_tier, v.verification_status,
        CASE WHEN r.report_period_end IS NULL THEN 'missing_period_end' END AS period_flag,
        CASE WHEN f.fact_id IS NOT NULL AND f.quality_status<>'validated' THEN 'fact_review_required' END AS fact_flag
