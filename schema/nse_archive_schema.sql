@@ -49,7 +49,7 @@ CREATE TABLE report (
   report_year_label TEXT,
   report_period_start TEXT,
   report_period_end TEXT,
-  date_source TEXT,
+  date_source TEXT NOT NULL DEFAULT 'missing',
   publication_date TEXT,
   document_title TEXT,
   webpage_title TEXT,
@@ -312,40 +312,29 @@ CREATE INDEX idx_market_observation_dataset ON market_observation(dataset_id);
 CREATE INDEX idx_market_sector_ticker ON market_sector_classification(ticker);
 CREATE INDEX idx_market_anomaly_status ON market_data_anomaly(resolution_status, severity);
 
-CREATE VIEW market_clean AS
-SELECT observation_id, dataset_id, dataset_name, original_filename, release_period,
-       source_url, source_provider, license_name, rights_status, source_row_number,
-       trading_date, ticker, company_name, low_12m, high_12m, day_low, day_high,
-       day_price, previous_price, change_value, change_percent, volume,
-       adjusted_price, adjustment_factor, parse_status, anomaly_status
-FROM (
-  SELECT o.observation_id, o.dataset_id, d.dataset_name, d.original_filename,
-         d.release_period, d.source_url, d.source_provider, d.license_name,
-         d.rights_status, o.source_row_number, o.trading_date, o.ticker,
-         o.company_name, o.low_12m, o.high_12m, o.day_low, o.day_high,
-         o.day_price, o.previous_price, o.change_value, o.change_percent,
-         o.volume, o.adjusted_price, o.adjustment_factor, o.parse_status,
-         o.anomaly_status,
-         ROW_NUMBER() OVER (
-           PARTITION BY o.ticker, o.trading_date
-           ORDER BY CAST(substr(d.release_period, 1, 4) AS INTEGER) DESC,
-                    (o.volume IS NOT NULL) DESC, o.observation_id ASC
-         ) AS row_rank
-  FROM market_observation o
-  JOIN market_dataset d ON d.dataset_id=o.dataset_id
-  WHERE o.ticker IS NOT NULL AND trim(o.ticker)<>''
-    AND o.trading_date IS NOT NULL
-)
-WHERE row_rank=1;
+-- One deterministic observation per ticker/date for analysis. Raw observations
+-- remain in market_observation with their release provenance intact.
+CREATE TABLE market_clean (
+  ticker TEXT NOT NULL,
+  trading_date TEXT NOT NULL,
+  observation_id INTEGER NOT NULL UNIQUE REFERENCES market_observation(observation_id),
+  dataset_id INTEGER NOT NULL REFERENCES market_dataset(dataset_id),
+  selection_reason TEXT NOT NULL,
+  PRIMARY KEY (ticker, trading_date)
+);
+
+CREATE INDEX idx_market_clean_observation ON market_clean(observation_id);
 
 CREATE VIEW vw_market_price_panel AS
-SELECT observation_id, dataset_name, original_filename, release_period,
-       source_url, source_provider, license_name, rights_status,
-       source_row_number, trading_date, ticker, company_name, low_12m,
-       high_12m, day_low, day_high, day_price, previous_price, change_value,
-       change_percent, volume, adjusted_price, adjustment_factor, parse_status,
-       anomaly_status
-FROM market_clean;
+SELECT o.observation_id, d.dataset_name, d.original_filename, d.release_period,
+       d.source_url, d.source_provider, d.license_name, d.rights_status,
+       o.source_row_number, o.trading_date, o.ticker, o.company_name,
+       o.low_12m, o.high_12m, o.day_low, o.day_high, o.day_price,
+       o.previous_price, o.change_value, o.change_percent, o.volume,
+       o.adjusted_price, o.adjustment_factor, o.parse_status, o.anomaly_status
+FROM market_clean c
+JOIN market_observation o ON o.observation_id=c.observation_id
+JOIN market_dataset d ON d.dataset_id=o.dataset_id;
 
 CREATE VIEW vw_market_sector_panel AS
 SELECT s.sector_id, d.dataset_name, d.original_filename, d.release_period,

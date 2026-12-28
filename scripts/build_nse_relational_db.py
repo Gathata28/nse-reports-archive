@@ -9,6 +9,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from norp_engine import classify_frequency
 
+from norp_db import connect, integrity_errors, populate_market_clean
+
 BASE = Path(__import__('os').environ.get('NORP_ROOT', Path(__file__).resolve().parents[1]))
 ROOT = BASE / 'data' / 'indexes' if (BASE / 'data' / 'indexes' / 'nse_reports_normalized_validated.csv').exists() else BASE
 PDF_ROOT = BASE / 'data' / 'retrieved' if (BASE / 'data' / 'retrieved').exists() else BASE
@@ -61,7 +63,7 @@ def subtract_months(year, month, day, months):
     target_day = min(day, monthrange(target_year, target_month)[1])
     return datetime(target_year, target_month, target_day).date().isoformat()
 
-def infer_report_period(row, fiscal_end):
+def infer_report_period(row, fiscal_end=None):
     title = ' '.join(str(row.get(key) or '') for key in ('document_title', 'webpage_title', 'document_subtype', 'download_url'))
     label = str(row.get('report_year_label') or '').strip()
     range_match = re.fullmatch(r'((?:19|20)\d{2})\s*[/\-]\s*(\d{2}|(?:19|20)\d{2})', label)
@@ -79,7 +81,7 @@ def infer_report_period(row, fiscal_end):
         else:
             years = set(map(int, re.findall(r'(?<!\d)(?:19|20)\d{2}(?!\d)', title)))
     if len(years) != 1:
-        return None
+        return None, None, None
     year = next(iter(years))
 
     frequency = (row.get('report_frequency') or '').strip().lower()
@@ -103,34 +105,40 @@ def infer_report_period(row, fiscal_end):
     month, day = map(int, (fiscal_end or '12-31').split('-'))
     year_end = datetime(year, month, day).date().isoformat()
     if kind == 'annual':
-        return year_end
-    if kind == 'half-year':
-        return subtract_months(year, month, day, 6)
-    if kind == 'quarter':
+        period_end = year_end
+    elif kind == 'half-year':
+        period_end = subtract_months(year, month, day, 6)
+    elif kind == 'quarter':
         text = f'{row.get("document_title") or ""} {row.get("webpage_title") or ""} {row.get("download_url") or ""}'.lower()
         quarter = re.search(r'\bq([1-4])(?:[-_ ]?fy(?:[-_ ]?\d{2,4})?)?\b|\b([1-4])(?:st|nd|rd|th)\s+quarter\b', text)
         if not quarter:
-            return None
+            return None, None, None
         number = int(quarter.group(1) or quarter.group(2))
-        return subtract_months(year, month, day, 3 * (4 - number))
-    return None
+        period_end = subtract_months(year, month, day, 3 * (4 - number))
+    else:
+        return None, None, None
+    return str(year), period_end, 'inferred_from_title'
 
 def record_market_anomalies(cur, now):
     cur.execute("""
         INSERT INTO market_data_anomaly
           (dataset_id, observation_id, source_row_number, anomaly_type, severity,
            detail, detected_at, resolution_status)
-        SELECT clean.dataset_id, clean.observation_id, clean.source_row_number,
+        SELECT clean.dataset_id, clean.observation_id, observation.source_row_number,
                'conflicting_duplicate', 'high',
                'Multiple source rows for ticker/date have conflicting day_price values.',
                ?, 'open'
         FROM market_clean AS clean
+        JOIN market_observation AS observation
+          ON observation.observation_id=clean.observation_id
         JOIN (
           SELECT ticker, trading_date
           FROM market_observation
           GROUP BY ticker, trading_date
           HAVING COUNT(DISTINCT day_price) > 1
-        ) AS conflicts USING (ticker, trading_date)
+        ) AS conflicts
+          ON conflicts.ticker=clean.ticker
+         AND conflicts.trading_date=clean.trading_date
         WHERE NOT EXISTS (
           SELECT 1 FROM market_data_anomaly AS a
           WHERE a.observation_id=clean.observation_id
@@ -178,29 +186,6 @@ def validate_database(path):
     finally:
         connection.close()
 
-def preserve_market_data(existing_db, connection):
-    if not existing_db.exists():
-        return
-    connection.execute('ATTACH DATABASE ? AS previous', (str(existing_db),))
-    tables = {row[0] for row in connection.execute(
-        "SELECT name FROM previous.sqlite_master WHERE type='table' AND name LIKE 'market_%'"
-    )}
-    for table in (
-        'market_dataset', 'market_observation', 'market_sector_classification',
-        'market_import_file', 'market_data_anomaly',
-    ):
-        if table not in tables:
-            continue
-        source_columns = {row[1] for row in connection.execute(f'PRAGMA previous.table_info({table})')}
-        target_columns = {row[1] for row in connection.execute(f'PRAGMA table_info({table})')}
-        columns = sorted(source_columns & target_columns)
-        if not columns:
-            continue
-        names = ', '.join(f'"{column}"' for column in columns)
-        connection.execute(
-            f'INSERT INTO "{table}" ({names}) SELECT {names} FROM previous."{table}"'
-        )
-
 def bool01(x):
     return 1 if str(x).lower() in ('1','yes','true','y') else 0
 
@@ -217,6 +202,7 @@ def source_tier(x):
     if 'issuer' in s or 'first' in s or 'official' in s:
         return 'issuer_first_party'
     return 'unknown'
+
 
 def extract_pdf_pages(pdf_path):
     binary = shutil.which('pdftotext')
@@ -246,6 +232,45 @@ def probable_facts(page_text):
             facts.append((m.group(1).strip(), line, nums))
     return facts
 
+
+def preserve_market_data(con, source_db):
+    """Copy the separately imported market layer into a rebuilt database."""
+    if not source_db or not Path(source_db).exists():
+        return 0
+    con.execute('ATTACH DATABASE ? AS old_market', (str(source_db),))
+    try:
+        old_tables = {row[0] for row in con.execute("SELECT name FROM old_market.sqlite_master WHERE type='table'")}
+        required = {'market_dataset', 'market_observation', 'market_sector_classification', 'market_import_file', 'market_data_anomaly'}
+        if not required.issubset(old_tables):
+            return 0
+        for table, columns in (
+            ('market_dataset', 'dataset_id,dataset_name,original_filename,source_archive,source_relative_path,release_period,source_url,source_title,source_provider,license_name,license_url,attribution,rights_status,source_file_sha256,source_file_bytes,imported_at,notes'),
+            ('market_observation', 'observation_id,dataset_id,source_row_number,trading_date,ticker,company_name,low_12m,high_12m,day_low,day_high,day_price,previous_price,change_value,change_percent,volume,adjusted_price,adjustment_factor,raw_row_json,parse_status,anomaly_status,notes'),
+            ('market_sector_classification', 'sector_id,dataset_id,source_row_number,sector,ticker,company_name,raw_row_json,parse_status'),
+            ('market_import_file', 'import_file_id,dataset_id,original_archive,extracted_relative_path,file_sha256,byte_size,row_count,file_format,rights_status,notes'),
+            ('market_data_anomaly', 'anomaly_id,dataset_id,observation_id,source_row_number,anomaly_type,severity,detail,detected_at,resolution_status'),
+        ):
+            con.execute(f'INSERT INTO {table} ({columns}) SELECT {columns} FROM old_market.{table}')
+        con.execute("DELETE FROM market_data_anomaly WHERE anomaly_type='conflicting_duplicate'")
+        con.execute('''
+            INSERT INTO market_data_anomaly(dataset_id, observation_id, source_row_number,
+                anomaly_type, severity, detail, detected_at, resolution_status)
+            SELECT o.dataset_id, o.observation_id, o.source_row_number,
+                'extreme_change_percent', 'review',
+                'Absolute change_percent exceeds 50 and requires review.', ?, 'open'
+            FROM market_observation o
+            WHERE ABS(o.change_percent) > 50
+              AND NOT EXISTS (
+                SELECT 1 FROM market_data_anomaly a
+                WHERE a.observation_id=o.observation_id AND a.anomaly_type='extreme_change_percent'
+              )
+        ''', (datetime.now(timezone.utc).isoformat(),))
+        populate_market_clean(con)
+        return con.execute('SELECT COUNT(*) FROM market_observation').fetchone()[0]
+    finally:
+        con.commit()
+        con.execute('DETACH DATABASE old_market')
+
 def main():
     master=rows(ROOT/'nse_reports_normalized_validated.csv')
     current=rows(ROOT/'current_nse_universe.csv')
@@ -253,15 +278,26 @@ def main():
     gaps=rows(ROOT/'current_gap_disclosures.csv')
     validation=rows(ROOT/'nse_link_validation_sample.csv')
     manifest=rows(ROOT/'downloaded_files_manifest.csv')
-    build_db_path=ROOT/'nse_reports_archive.new.sqlite'
-    if build_db_path.exists(): build_db_path.unlink()
-    con=sqlite3.connect(build_db_path)
-    con.execute('PRAGMA foreign_keys=ON')
+    existing_market_db = DB if DB.exists() else None
+    if existing_market_db:
+        with sqlite3.connect(existing_market_db) as probe:
+            has_market_rows = probe.execute('SELECT COUNT(*) FROM sqlite_master WHERE name="market_observation"').fetchone()[0] > 0 and probe.execute('SELECT COUNT(*) FROM market_observation').fetchone()[0] > 0
+        if not has_market_rows:
+            backup = DB.with_name(DB.name + '.bak')
+            if backup.exists():
+                with sqlite3.connect(backup) as backup_probe:
+                    backup_has_rows = backup_probe.execute('SELECT COUNT(*) FROM sqlite_master WHERE name="market_observation"').fetchone()[0] > 0 and backup_probe.execute('SELECT COUNT(*) FROM market_observation').fetchone()[0] > 0
+                if backup_has_rows:
+                    existing_market_db = backup
+    build_db = DB.with_name(DB.name + '.new')
+    if build_db.exists(): build_db.unlink()
+    con=connect(build_db)
     con.executescript(SCHEMA.read_text())
     cur=con.cursor()
     now=datetime.now(timezone.utc).isoformat()
     cur.execute('INSERT INTO extraction_run(run_started_at,pipeline_version,input_record_count,notes) VALUES (?,?,?,?)',(now,'nse-relational-v1',len(master),'Metadata imported from normalized archive; local PDF text/fact extraction is conservative and review-flagged.'))
     run_id=cur.lastrowid
+    preserved_market_rows = preserve_market_data(con, existing_market_db)
 
     issuer_keys={}
     issuer_fiscal_year_ends={}
@@ -290,10 +326,14 @@ def main():
     for r in master:
         rid=val(r,'record_id'); ticker=val(r,'ticker'); name=val(r,'issuer') or 'Unknown issuer'; iid=issuer_keys[(ticker or '',name.lower())]
         source_period=norm_date(val(r,'report_period_end'))
-        period_end=source_period or infer_report_period(r, issuer_fiscal_year_ends.get((ticker or '').upper()))
-        date_source='source_record' if source_period else ('inferred_from_title' if period_end else None)
+        inferred_year, inferred_period, inferred_source = infer_report_period(
+            r, issuer_fiscal_year_ends.get((ticker or '').upper())
+        )
+        period_end=source_period or inferred_period
+        date_source='source_record' if source_period else (inferred_source or 'missing')
+        year_label=nullable(val(r,'report_year_label')) or inferred_year
         cur.execute('INSERT INTO report(report_id,issuer_id,ticker,report_frequency,document_subtype,core_report_flag,report_year_label,report_period_start,report_period_end,date_source,publication_date,document_title,webpage_title,collection_date,dedupe_group,notes) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',(
-            rid,iid,ticker,nullable(val(r,'report_frequency')),nullable(val(r,'document_subtype')),bool01(val(r,'core_report_flag')),nullable(val(r,'report_year_label')),None,period_end,date_source,norm_date(val(r,'publication_date')),nullable(val(r,'document_title')),nullable(val(r,'webpage_title')),nullable(val(r,'collection_date')),nullable(val(r,'dedupe_group')),nullable(val(r,'notes'))))
+            rid,iid,ticker,nullable(val(r,'report_frequency')),nullable(val(r,'document_subtype')),bool01(val(r,'core_report_flag')),year_label,None,period_end,date_source,norm_date(val(r,'publication_date')),nullable(val(r,'document_title')),nullable(val(r,'webpage_title')),nullable(val(r,'collection_date')),nullable(val(r,'dedupe_group')),nullable(val(r,'notes'))))
         if period_end is None:
             cur.execute('INSERT INTO report_date_review_queue(report_id,review_reason,queued_at) VALUES (?,?,?)',(
                 rid,'No unambiguous reporting year and frequency could be inferred from the report metadata.',now))
@@ -330,7 +370,6 @@ def main():
         rid=val(r,'record_id','report_id')
         if rid:
             cur.execute('UPDATE report_validation SET validation_date=COALESCE(validation_date,?),validation_method=COALESCE(validation_method,?),observed_content_type=COALESCE(observed_content_type,?),http_status=COALESCE(http_status,?),verification_status=?,error_text=COALESCE(error_text,?) WHERE report_id=?',(norm_date(val(r,'validation_date')),val(r,'validation_method'),val(r,'content_type_observed','content_type'),int(val(r,'http_status')) if str(val(r,'http_status') or '').isdigit() else None,val(r,'verification_status') or val(r,'status') or 'sample_validated',val(r,'error','validation_error'),rid))
-    preserve_market_data(DB, con)
     record_market_anomalies(cur, now)
     artifacts=['nse_reports_normalized_validated.csv','nse_first_party_tranche_index.csv','current_nse_universe.csv','current_issuer_coverage_log.csv','historical_nse_universe.csv','current_gap_disclosures.csv','nse_link_validation_sample.csv','downloaded_files_manifest.csv']
     for name in artifacts:
@@ -338,15 +377,27 @@ def main():
         if p.exists(): cur.execute('INSERT INTO source_artifact(artifact_name,artifact_type,local_path,sha256,description) VALUES (?,?,?,?,?)',(name,'csv',str(p.relative_to(BASE) if p.is_relative_to(BASE) else p),hashlib.sha256(p.read_bytes()).hexdigest(), 'Imported or supporting archive artifact'))
     cur.execute('UPDATE extraction_run SET run_completed_at=?,report_count=?,issuer_count=?,fact_count=(SELECT COUNT(*) FROM report_fact),qualitative_count=(SELECT COUNT(*) FROM report_qualitative),warning_count=(SELECT COUNT(*) FROM report_fact WHERE quality_status<>"validated"),error_count=0 WHERE run_id=?',(datetime.now(timezone.utc).isoformat(),len(master),len(issuer_keys),run_id))
     con.commit()
-    result={'database':str(DB),'reports':len(master),'issuers':len(issuer_keys),'facts':cur.execute('SELECT COUNT(*) FROM report_fact').fetchone()[0],'text_rows':cur.execute('SELECT COUNT(*) FROM report_text').fetchone()[0],'files':cur.execute('SELECT COUNT(*) FROM report_file').fetchone()[0],'gaps':cur.execute('SELECT COUNT(*) FROM coverage_gap').fetchone()[0]}
+    result={
+        'database': str(DB),
+        'reports': len(master),
+        'issuers': len(issuer_keys),
+        'facts': cur.execute('SELECT COUNT(*) FROM report_fact').fetchone()[0],
+        'text_rows': cur.execute('SELECT COUNT(*) FROM report_text').fetchone()[0],
+        'files': cur.execute('SELECT COUNT(*) FROM report_file').fetchone()[0],
+        'gaps': cur.execute('SELECT COUNT(*) FROM coverage_gap').fetchone()[0],
+        'preserved_market_rows': preserved_market_rows,
+    }
+    violations = integrity_errors(con)
+    if violations:
+        raise RuntimeError(f'new database has foreign-key violations: {violations[:3]}')
     con.close()
-    validate_database(build_db_path)
+    validate_database(build_db)
     if DB.exists():
         backup=DB.with_suffix(DB.suffix+'.bak')
         backup_temp=backup.with_name(backup.name+'.tmp')
         if backup_temp.exists(): backup_temp.unlink()
         shutil.copy2(DB, backup_temp)
         backup_temp.replace(backup)
-    build_db_path.replace(DB)
+    build_db.replace(DB)
     print(json.dumps(result,indent=2))
 if __name__=='__main__': main()

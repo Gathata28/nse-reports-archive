@@ -46,7 +46,7 @@ dev = ["pytest>=8.0", "build>=1.2", "twine>=5.0"]
 
 [tool.setuptools]
 package-dir = {"" = "scripts"}
-py-modules = ["download_reports", "norp_engine", "norp_import", "ocr_local_pdfs", "generate_bundle_report"]
+py-modules = ["download_reports", "norp_db", "norp_engine", "norp_import", "ocr_local_pdfs", "generate_bundle_report"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

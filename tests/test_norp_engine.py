@@ -34,6 +34,21 @@ def test_frequency_classification_is_conservative():
     assert infer_year("", "H1FY24 results") == "2024"
 
 
+def test_report_period_inference_records_provenance():
+    from build_nse_relational_db import infer_report_period
+
+    year, period_end, source = infer_report_period(
+        {"document_title": "Example PLC Annual Report 2024", "report_frequency": "Annual / full-year"}
+    )
+    assert (year, period_end, source) == ("2024", "2024-12-31", "inferred_from_title")
+
+
+def test_report_period_inference_does_not_guess_without_year_or_frequency():
+    from build_nse_relational_db import infer_report_period
+
+    assert infer_report_period({"document_title": "Investor Update"}) == (None, None, None)
+
+
 def test_deduplicate_keeps_first_source_record():
     records = [
         {"issuer": "Example PLC", "download_url": "https://example.test/a.pdf", "title": "A"},
@@ -58,28 +73,28 @@ def test_report_period_inference_uses_fiscal_year_and_leaves_ambiguous_dates_uns
         "report_frequency": "Annual / full-year",
         "document_title": "Annual report",
     }
-    assert infer_report_period(annual, "03-31") == "2025-03-31"
+    assert infer_report_period(annual, "03-31") == ("2025", "2025-03-31", "inferred_from_title")
 
     half_year = {
         "report_year_label": "2025",
         "report_frequency": "Semi-annual / half-year",
         "document_title": "Interim results",
     }
-    assert infer_report_period(half_year, "03-31") == "2024-09-30"
+    assert infer_report_period(half_year, "03-31") == ("2025", "2024-09-30", "inferred_from_title")
 
     quarter = {
         "report_year_label": "2025",
         "report_frequency": "Quarterly",
         "document_title": "Q3 results",
     }
-    assert infer_report_period(quarter, "12-31") == "2025-09-30"
+    assert infer_report_period(quarter, "12-31") == ("2025", "2025-09-30", "inferred_from_title")
 
     ambiguous = {
         "report_year_label": "",
         "report_frequency": "Quarterly",
         "document_title": "Quarterly results 2024 and 2025",
     }
-    assert infer_report_period(ambiguous, None) is None
+    assert infer_report_period(ambiguous, None) == (None, None, None)
 
     short_fiscal_year = {
         "report_year_label": "",
@@ -87,17 +102,18 @@ def test_report_period_inference_uses_fiscal_year_and_leaves_ambiguous_dates_uns
         "document_subtype": "Results booklet",
         "document_title": "HY26 Results Booklet",
     }
-    assert infer_report_period(short_fiscal_year, "03-31") == "2025-09-30"
+    assert infer_report_period(short_fiscal_year, "03-31") == ("2026", "2025-09-30", "inferred_from_title")
 
     range_label = {
         "report_year_label": "2024/25",
         "report_frequency": "Annual / full-year",
         "document_title": "Annual report",
     }
-    assert infer_report_period(range_label, None) == "2025-12-31"
+    assert infer_report_period(range_label, None) == ("2025", "2025-12-31", "inferred_from_title")
 
 def test_market_clean_prefers_latest_release_then_volume_then_lowest_observation_id(tmp_path):
     import sqlite3
+    from norp_db import populate_market_clean
 
     schema = Path(__file__).resolve().parents[1] / "schema" / "nse_archive_schema.sql"
     connection = sqlite3.connect(tmp_path / "market.sqlite")
@@ -121,8 +137,9 @@ def test_market_clean_prefers_latest_release_then_volume_then_lowest_observation
             (dataset_id, 2, "2025-01-02", "EXM", price, volume),
         )
 
+    populate_market_clean(connection)
     assert connection.execute(
-        "SELECT observation_id, day_price FROM market_clean"
+        "SELECT observation_id, day_price FROM vw_market_price_panel"
     ).fetchall() == [(2, 2.0)]
     assert connection.execute("SELECT COUNT(*) FROM vw_market_price_panel").fetchone()[0] == 1
     connection.close()
