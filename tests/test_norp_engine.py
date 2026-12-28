@@ -224,6 +224,24 @@ def test_bundle_outputs_stages_release_assets_outside_tree(tmp_path):
     assert all(item["license_metadata"] for item in manifest["artifacts"])
 
 
+def test_bundle_outputs_includes_extra_assets_in_manifest_and_checksums(tmp_path):
+    import json
+    from bundle_outputs import build_bundle
+
+    root = tmp_path / "NORP"
+    (root / "data" / "indexes").mkdir(parents=True)
+    (root / "data" / "indexes" / "nse_reports_archive.sqlite").write_bytes(b"sqlite-test")
+    (root / "data" / "indexes" / "reports.csv").write_text("record_id\n", encoding="utf-8")
+    executable = tmp_path / "norp-linux-x86_64"
+    executable.write_bytes(b"rust executable")
+    output = tmp_path / "release"
+    result = build_bundle(root, output, "0.4.0", [executable])
+    manifest = json.loads(Path(result["manifest"]).read_text(encoding="utf-8"))
+    assets = {item["filename"]: item for item in manifest["artifacts"]}
+    assert assets["norp-linux-x86_64"]["sha256"]
+    assert "norp-linux-x86_64" in Path(result["checksums"]).read_text(encoding="utf-8")
+
+
 def test_bundle_outputs_rejects_working_tree_destination(tmp_path):
     import pytest
     from bundle_outputs import build_bundle

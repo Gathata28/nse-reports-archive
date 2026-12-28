@@ -16,6 +16,12 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
 
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build Rust CLI
+        run: cargo build --release --locked
+
       - name: Set up Python
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
@@ -31,10 +37,13 @@ jobs:
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
+          cp target/release/norp /tmp/norp-linux-x86_64
           python scripts/bundle_outputs.py \
             --version "${RELEASE_TAG#v}" \
-            --output-dir /tmp/norp-release
-          cp /tmp/norp-dist/* /tmp/norp-release/
+            --output-dir /tmp/norp-release \
+            --extra-asset /tmp/norp-linux-x86_64 \
+            --extra-asset "/tmp/norp-dist/norp_nse_report_analysis-${RELEASE_TAG#v}-py3-none-any.whl" \
+            --extra-asset "/tmp/norp-dist/norp_nse_report_analysis-${RELEASE_TAG#v}.tar.gz"
           cp docs/release_notes_template.md /tmp/release-notes.md
           sed -i "s/{{VERSION}}/${RELEASE_TAG#v}/g; s/{{TAG}}/${RELEASE_TAG}/g; s/{{COMMIT}}/${GITHUB_SHA}/g" /tmp/release-notes.md
 

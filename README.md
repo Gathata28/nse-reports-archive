@@ -10,12 +10,32 @@ The SQLite database imports the full normalized report index and adds issuer, re
 
 The database also includes 32 attached NSE market-data datasets, 381,400 raw price observations, 313,048 cleaned price-panel rows, and 577 sector-classification rows covering source releases from 2007 through June 2026. Every original market-data row is retained with its source archive, original path, checksum, release period, raw JSON representation, and parsing/anomaly status; `vw_market_price_panel` reads the unique `market_clean` layer rather than double-counting overlapping releases. Report periods are source-labelled or explicitly marked `inferred_from_title`; unresolved dates remain NULL. The source records identify these datasets as Mendeley Data releases under CC BY 4.0; see `docs/market_data_licensing.md` for required attribution. The repository MIT license applies to code and documentation only.
 
+## Rust application
+
+The reusable NORP application is being consolidated into the Rust `norp` CLI and library under `src/`. The crate has explicit modules for report-domain normalization, source import, SQLite catalog access and integrity checks, public PDF retrieval with SHA-256 manifests, text-first PDF extraction with OCR fallback, and bundle reporting. Rust builds are reproducible through the committed `Cargo.lock`; PDF extraction still uses the system Poppler and Tesseract binaries.
+
+```bash
+cargo test
+cargo run -- --help
+cargo run -- import --config ./issuer.json --dry-run
+cargo run -- db-check --database data/indexes/nse_reports_archive.sqlite
+cargo run -- download --database data/indexes/nse_reports_archive.sqlite \
+  --output-dir ./downloads/kplc --ticker KPLC --dry-run
+cargo run -- extract-pdfs --input-dir ./downloads/kplc
+cargo run -- bundle-report --download-manifest ./downloads/kplc/download_manifest.jsonl \
+  --extraction-manifest ./downloads/kplc/extraction_manifest.jsonl \
+  --output ./downloads/kplc/BUNDLE_STATUS.md
+```
+
+The migration is staged: the established database rebuild pipeline and source-specific research/collection utilities in `scripts/` remain available while their behavior is moved into Rust. `cargo test` covers the Rust core; the Python checks below still cover retained utilities. Do not remove the Python compatibility path until equivalent Rust commands and data-quality checks are in place.
+
 ## Layout
 
 | Directory | Contents |
 | --- | --- |
 | `docs/` | Project documentation, schema explanation, research notes, and limitations |
-| `scripts/` | Portable Python collection, normalization, validation, workbook, OCR, database, and test scripts |
+| `src/` | Rust library modules and the `norp` command-line application |
+| `scripts/` | Retained Python database rebuild, research, collection, and compatibility utilities |
 | `schema/` | SQLite DDL and relational schema definitions |
 | `data/indexes/` | CSV, XLSX, SQLite, and structured analysis artifacts |
 | `data/sources/` | Preserved HTML, JSON, text, and PDF source materials |
@@ -24,9 +44,9 @@ The database also includes 32 attached NSE market-data datasets, 381,400 raw pri
 | `data/original/` | Original archive ZIP snapshots |
 | `examples/` | Example queries and sample analysis workflows |
 
-## Dependencies
+## Retained Python utility dependencies
 
-Python dependencies are listed in `requirements.txt`; project metadata and pytest configuration are also available in `pyproject.toml`. PDF extraction and OCR require these system binaries to be installed and available on `PATH`:
+Python dependencies are listed in `requirements.txt` for retained utilities. PDF extraction and OCR require these system binaries to be installed and available on `PATH`:
 
 | Binary | Package/source | Used by |
 | --- | --- | --- |
@@ -36,7 +56,7 @@ Python dependencies are listed in `requirements.txt`; project metadata and pytes
 
 The extraction scripts fail explicitly with an actionable error when a required binary is unavailable or a subprocess fails. This prevents a missing system dependency from silently producing incomplete output.
 
-## Quick start
+## Python compatibility checks
 
 ```bash
 python -m venv .venv
@@ -52,29 +72,31 @@ Useful views include `vw_report_catalog`, `vw_periodic_core_reports`, `vw_fact_p
 
 ## Filtered public PDF downloads
 
-Use `scripts/download_reports.py` to download all reports or any combination of sector, company, ticker, year range, report frequency, and document subtype filters. The command writes a resumable checksum manifest and can optionally create a ZIP archive. See [`docs/DOWNLOAD_REPORTS.md`](docs/DOWNLOAD_REPORTS.md) for examples, output statuses, landing-page behavior, and responsible handling of blocked hosts.
+Use the Rust `norp download` command to filter by sector, company, ticker, year range, report frequency, and document subtype. It writes a resumable checksum manifest and can optionally create a ZIP archive. Use `--dry-run` to inspect the exact selection before making network requests. The Python `scripts/download_reports.py` command remains available for compatibility.
 
 ```bash
-python scripts/download_reports.py \
+cargo run -- download \
+  --database data/indexes/nse_reports_archive.sqlite \
   --output-dir ./downloads/banking-2020-2025 \
   --sector BANKING \
   --year-from 2020 \
   --year-to 2025 \
-  --csv-manifest ./downloads/banking-2020-2025.csv
+  --csv-manifest ./downloads/banking-2020-2025.csv \
+  --dry-run
 ```
 
-Use `--dry-run` first to inspect the exact selection without making network requests.
+See [`docs/DOWNLOAD_REPORTS.md`](docs/DOWNLOAD_REPORTS.md) for output statuses, landing-page behavior, and responsible handling of blocked hosts.
 
-## Install the tools as a Python package
+## Install retained Python compatibility tools
 
 NORP also provides a pip-installable wheel and source distribution. Install the tools with `python -m pip install norp-nse-report-analysis` when a package release is available. The large SQLite archive is distributed separately through GitHub Releases, so installed users pass its path with `--database`. See [`docs/PACKAGING_AND_RELEASES.md`](docs/PACKAGING_AND_RELEASES.md) for beginner and maintainer instructions.
 
 ```bash
 python -m pip install norp-nse-report-analysis
-norp-download-reports --database ./nse_reports_archive_0.3.0.sqlite --output-dir ./downloads/kplc --ticker KPLC
+norp-download-reports --database ./nse_reports_archive_0.4.0.sqlite --output-dir ./downloads/kplc --ticker KPLC
 ```
 
-Maintainers publish versioned assets by pushing a tag such as `v0.3.0`. The tagged workflow builds the wheel and source distribution, stages the database and index ZIP outside Git history, generates checksums and a release manifest, and publishes the GitHub Release. The manifest contract is defined in [`docs/release_manifest.schema.json`](docs/release_manifest.schema.json), and the release-note template is [`docs/release_notes_template.md`](docs/release_notes_template.md).
+Maintainers publish versioned assets by pushing a tag such as `v0.4.0`. The tagged workflow builds the Rust CLI, wheel, and source distribution, stages the database and index ZIP outside Git history, generates checksums and a release manifest, and publishes the GitHub Release. The manifest contract is defined in [`docs/release_manifest.schema.json`](docs/release_manifest.schema.json), and the release-note template is [`docs/release_notes_template.md`](docs/release_notes_template.md).
 
 ## Provenance and responsible use
 
@@ -88,18 +110,17 @@ Please cite the project using `CITATION.cff` and preserve the source URL and pag
 
 ## Extract and document a downloaded bundle
 
-A downloaded PDF is a retrieved source file, not yet a reviewed report. The optional extraction command recursively scans a download directory, prefers the PDF’s existing text layer, and falls back to OCR only when direct extraction is insufficient:
+A downloaded PDF is a retrieved source file, not yet a reviewed report. The Rust extraction command recursively scans a download directory, prefers the PDF’s existing text layer, and falls back to OCR only when direct extraction is insufficient:
 
 ```bash
-norp-extract-pdfs \
-  --input-dir ./downloads/banking \
-  --manifest ./downloads/banking/extraction_manifest.jsonl
+cargo run -- extract-pdfs \
+  --input-dir ./downloads/banking
 ```
 
 Then create a bundle-level completion report:
 
 ```bash
-norp-bundle-report \
+cargo run -- bundle-report \
   --download-manifest ./downloads/banking/download_manifest.jsonl \
   --extraction-manifest ./downloads/banking/extraction_manifest.jsonl \
   --output ./downloads/banking/BUNDLE_STATUS.md \
