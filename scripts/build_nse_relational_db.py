@@ -243,14 +243,14 @@ def preserve_market_data(con, source_db):
         required = {'market_dataset', 'market_observation', 'market_sector_classification', 'market_import_file', 'market_data_anomaly'}
         if not required.issubset(old_tables):
             return 0
-        for table, columns in (
-            ('market_dataset', 'dataset_id,dataset_name,original_filename,source_archive,source_relative_path,release_period,source_url,source_title,source_provider,license_name,license_url,attribution,rights_status,source_file_sha256,source_file_bytes,imported_at,notes'),
-            ('market_observation', 'observation_id,dataset_id,source_row_number,trading_date,ticker,company_name,low_12m,high_12m,day_low,day_high,day_price,previous_price,change_value,change_percent,volume,adjusted_price,adjustment_factor,raw_row_json,parse_status,anomaly_status,notes'),
-            ('market_sector_classification', 'sector_id,dataset_id,source_row_number,sector,ticker,company_name,raw_row_json,parse_status'),
-            ('market_import_file', 'import_file_id,dataset_id,original_archive,extracted_relative_path,file_sha256,byte_size,row_count,file_format,rights_status,notes'),
-            ('market_data_anomaly', 'anomaly_id,dataset_id,observation_id,source_row_number,anomaly_type,severity,detail,detected_at,resolution_status'),
+        for statement in (
+            'INSERT INTO market_dataset (dataset_id,dataset_name,original_filename,source_archive,source_relative_path,release_period,source_url,source_title,source_provider,license_name,license_url,attribution,rights_status,source_file_sha256,source_file_bytes,imported_at,notes) SELECT dataset_id,dataset_name,original_filename,source_archive,source_relative_path,release_period,source_url,source_title,source_provider,license_name,license_url,attribution,rights_status,source_file_sha256,source_file_bytes,imported_at,notes FROM old_market.market_dataset',
+            'INSERT INTO market_observation (observation_id,dataset_id,source_row_number,trading_date,ticker,company_name,low_12m,high_12m,day_low,day_high,day_price,previous_price,change_value,change_percent,volume,adjusted_price,adjustment_factor,raw_row_json,parse_status,anomaly_status,notes) SELECT observation_id,dataset_id,source_row_number,trading_date,ticker,company_name,low_12m,high_12m,day_low,day_high,day_price,previous_price,change_value,change_percent,volume,adjusted_price,adjustment_factor,raw_row_json,parse_status,anomaly_status,notes FROM old_market.market_observation',
+            'INSERT INTO market_sector_classification (sector_id,dataset_id,source_row_number,sector,ticker,company_name,raw_row_json,parse_status) SELECT sector_id,dataset_id,source_row_number,sector,ticker,company_name,raw_row_json,parse_status FROM old_market.market_sector_classification',
+            'INSERT INTO market_import_file (import_file_id,dataset_id,original_archive,extracted_relative_path,file_sha256,byte_size,row_count,file_format,rights_status,notes) SELECT import_file_id,dataset_id,original_archive,extracted_relative_path,file_sha256,byte_size,row_count,file_format,rights_status,notes FROM old_market.market_import_file',
+            'INSERT INTO market_data_anomaly (anomaly_id,dataset_id,observation_id,source_row_number,anomaly_type,severity,detail,detected_at,resolution_status) SELECT anomaly_id,dataset_id,observation_id,source_row_number,anomaly_type,severity,detail,detected_at,resolution_status FROM old_market.market_data_anomaly',
         ):
-            con.execute(f'INSERT INTO {table} ({columns}) SELECT {columns} FROM old_market.{table}')
+            con.execute(statement)
         con.execute("DELETE FROM market_data_anomaly WHERE anomaly_type='conflicting_duplicate'")
         con.execute('''
             INSERT INTO market_data_anomaly(dataset_id, observation_id, source_row_number,
