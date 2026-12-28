@@ -4,24 +4,24 @@ This release was built from commit [`{{COMMIT}}`](https://github.com/Gathata28/N
 
 ## What is included
 
-The release contains the pip-installable NORP downloader and importer, the source distribution and wheel, the versioned SQLite archive snapshot, the CSV-index ZIP, the release manifest, and SHA-256 checksums.
+The release contains the Rust `norp` CLI for Linux x86-64, Python compatibility source distribution and wheel, the versioned SQLite archive snapshot, the CSV-index ZIP, the release manifest, and SHA-256 checksums.
 
-## Install the Python tools
+## Install the Rust CLI
 
-```bash
-python -m pip install norp-nse-report-analysis=={{VERSION}}
-```
+Download the `norp-linux-x86_64` asset, make it executable, and run `./norp-linux-x86_64 --help`. Build from source with `cargo build --release --locked` for other platforms.
 
-The large SQLite archive is distributed separately as a release asset. Download it when using the installed command outside a cloned repository, then pass its path with `--database`:
+The large SQLite archive is distributed separately as a release asset. Download it when using the CLI outside a cloned repository, then pass its path with `--database`:
 
 ```bash
-norp-download-reports \
+./norp-linux-x86_64 download \
   --database ./nse_reports_archive_{{VERSION}}.sqlite \
   --output-dir ./downloads/example \
   --ticker KPLC \
   --year-from 2020 \
   --year-to 2025
 ```
+
+The Python compatibility tools remain installable with `python -m pip install norp-nse-report-analysis=={{VERSION}}`.
 
 ## Verify the assets
 

@@ -11,6 +11,7 @@ import shutil
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Iterable
 
 
 def project_root() -> Path:
@@ -54,7 +55,12 @@ def make_indexes_zip(root: Path, destination: Path, version: str) -> list[Path]:
     return [zip_path]
 
 
-def build_bundle(root: Path, output_dir: Path, version: str) -> dict[str, object]:
+def build_bundle(
+    root: Path,
+    output_dir: Path,
+    version: str,
+    extra_assets: Iterable[Path] = (),
+) -> dict[str, object]:
     """Stage release assets, manifest metadata, and SHA-256 checksums externally.
 
     The destination must not be inside the repository working tree, preventing
@@ -72,6 +78,17 @@ def build_bundle(root: Path, output_dir: Path, version: str) -> dict[str, object
     database_asset = output_dir / f"nse_reports_archive_{version}.sqlite"
     shutil.copyfile(database, database_asset)
     assets = [database_asset, *make_indexes_zip(root, output_dir, version)]
+    filenames = {asset.name for asset in assets}
+    for source in extra_assets:
+        source = source.resolve()
+        if not source.is_file():
+            raise FileNotFoundError(source)
+        if source.name in filenames:
+            raise ValueError(f"duplicate release asset filename: {source.name}")
+        destination = output_dir / source.name
+        shutil.copyfile(source, destination)
+        assets.append(destination)
+        filenames.add(source.name)
 
     release_tag = version if version.startswith("v") else f"v{version}"
     records = []
@@ -118,8 +135,15 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Stage checksummed NORP GitHub Release artifacts outside the repository.")
     parser.add_argument("--version", required=True, help="Release label, such as 2026.08.28 or v2026.08.28.")
     parser.add_argument("--output-dir", type=Path, required=True, help="External staging directory, outside NORP.")
+    parser.add_argument(
+        "--extra-asset",
+        type=Path,
+        action="append",
+        default=[],
+        help="Additional file to copy into the release bundle and include in its checksums (repeatable).",
+    )
     args = parser.parse_args()
-    result = build_bundle(project_root(), args.output_dir, args.version)
+    result = build_bundle(project_root(), args.output_dir, args.version, args.extra_asset)
     print(json.dumps(result, indent=2))
     return 0
 
